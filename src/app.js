@@ -12,7 +12,7 @@ const mail=u=>userKey(u)+'@'+MAIL_DOMAIN;
 
 // ---------- estado ----------
 let uid=null,isOwner=false,ready=false,loadedFor=null,poll=null;
-let students={},blocks={},cancels={},reps={},board={},myDoc=undefined;
+let students={},blocks={},cancels={},reps={},board={},caps={},myDoc=undefined;
 let week=0,selDay=null,busy=false,adm=false,draft=null,created=null,opened={},pwOpen=false;
 
 // ---------- datas ----------
@@ -31,6 +31,7 @@ function occNames(date,h,wd){
   Object.values(reps).forEach(r=>{if(r.date===date&&r.hour===h)o.push(r.student_id)});
   return o;
 }
+const capOf=(date,h)=>isOwner?(caps[h]||CAP):((board[key(date,h)]||{}).cap||CAP);
 const count=(date,h,wd)=>isOwner?occNames(date,h,wd).length:((board[key(date,h)]||{}).used||0);
 function credits(date){const k=wk(date);
   return Object.values(cancels).filter(c=>wk(c.date)===k).length-Object.values(reps).filter(r=>wk(r.date)===k).length;
@@ -42,9 +43,10 @@ async function load(){
   const who=uid;
   try{
     if(isOwner){
-      const [s,c,r,b]=await Promise.all([sb.from('students').select('*'),sb.from('cancels').select('*'),sb.from('reps').select('*'),sb.from('blocks').select('id')]);
+      const [s,c,r,b,hc]=await Promise.all([sb.from('students').select('*'),sb.from('cancels').select('*'),sb.from('reps').select('*'),sb.from('blocks').select('id'),sb.from('hour_caps').select('*')]);
       if(who!==uid)return;
-      const e=s.error||c.error||r.error||b.error;if(e)throw e;
+      const e=s.error||c.error||r.error||b.error||hc.error;if(e)throw e;
+      caps={};hc.data.forEach(x=>caps[x.hour]=x.cap);
       students={};s.data.forEach(x=>students[x.id]=x);
       cancels={};c.data.forEach(x=>cancels[x.student_id+'_'+x.date+'_'+x.hour]=x);
       reps={};r.data.forEach(x=>reps[x.student_id+'_'+x.date+'_'+x.hour]=x);
@@ -148,7 +150,7 @@ function render(){
     h+='<h2>'+(isOwner?'Quadro da semana':'Marcar reposição')+'</h2>'+dayTabs(ds);
     const d=ds[selDay],date=dstr(d),wd=selDay+1,cr=isOwner?0:credits(date);
     (selDay===5?[7,8,9,10,11]:HOURS).forEach(hh=>{
-      const n=count(date,hh,wd),bl=blk(date,hh,wd),left=CAP-n,past=startOf(d,hh)<=now;
+      const n=count(date,hh,wd),bl=blk(date,hh,wd),left=capOf(date,hh)-n,past=startOf(d,hh)<=now;
       const inn=!isOwner&&!!(board[key(date,hh)]||{}).mine;
       let btn='';
       if(inn)btn='<span class="mut">Você</span>';
@@ -224,7 +226,7 @@ function start(user){
 }
 function stop(){
   clearInterval(poll);uid=null;loadedFor=null;ready=false;isOwner=false;myDoc=undefined;
-  students={};blocks={};cancels={};reps={};board={};draft=null;created=null;adm=false;week=0;selDay=null;
+  students={};blocks={};cancels={};reps={};board={};caps={};draft=null;created=null;adm=false;week=0;selDay=null;
   $('#app').hidden=true;$('#app').innerHTML='';$('#login').hidden=false;$('#who').textContent='Entre com o usuário e a senha que o seu treinador enviou.';
 }
 sb.auth.onAuthStateChange((ev,session)=>{

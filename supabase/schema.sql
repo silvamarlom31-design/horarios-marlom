@@ -9,3 +9,4 @@ alter table public.cancels enable row level security; alter table public.reps en
 -- Aluno só lê o próprio cadastro/desmarcações/reposições; ninguém grava direto: só pelas funções
 -- cancel_fixed, cancel_rep, book_rep (regras: 1h de antecedência, 3 vagas, ocupado, saldo da semana) e board (quadro sem nomes).
 -- O código completo das funções e políticas está nas migrações do projeto (Supabase > Database > Migrations: schema_horarios).
+-- Vagas por horário: tabela hour_caps (padrão 3; hoje 6h = 4). Para mudar, altere a linha da hora (ex.: update public.hour_caps set cap = 5 where hour = 6).

@@ -1,28 +1,18 @@
-import {initializeApp} from 'firebase/app';
-import {getAuth,signInWithEmailAndPassword,signOut,onAuthStateChanged,createUserWithEmailAndPassword,updatePassword,EmailAuthProvider,reauthenticateWithCredential,connectAuthEmulator} from 'firebase/auth';
-import {getFirestore,doc,collection,query,where,onSnapshot,getDoc,runTransaction,writeBatch,Timestamp,connectFirestoreEmulator} from 'firebase/firestore';
-import {firebaseConfig,ADMIN_USER,MAIL_DOMAIN} from './firebase-config.js';
-import BLOCKS_SEED from './blocks-seed.json';
+import {createClient} from '@supabase/supabase-js';
+import {SUPABASE_URL,SUPABASE_KEY,ADMIN_USER,MAIL_DOMAIN} from './config.js';
 
-const EMU=location.search.includes('emu');
-const cfg=EMU?{apiKey:'x',authDomain:'x',projectId:'demo-horarios',appId:'x'}:firebaseConfig;
+const sb=createClient(SUPABASE_URL,SUPABASE_KEY);
 const HOURS=[5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20],CAP=3,NAMES=['Seg','Ter','Qua','Qui','Sex','Sáb'];
 const $=s=>document.querySelector(s);
 const pad=n=>String(n).padStart(2,'0');
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(t){const e=$('#toast');e.textContent=t;e.classList.add('on');clearTimeout(toast.t);toast.t=setTimeout(()=>e.classList.remove('on'),3200)}
-
-if(!EMU&&cfg.apiKey==='COLE_AQUI'){document.body.innerHTML='<main><p>Falta configurar o Firebase (src/firebase-config.js).</p></main>';throw new Error('sem config')}
-const fapp=initializeApp(cfg),auth=getAuth(fapp),db=getFirestore(fapp);
-if(EMU){connectAuthEmulator(auth,'http://127.0.0.1:9099',{disableWarnings:true});connectFirestoreEmulator(db,'127.0.0.1',8080)}
-
-const userKey=u=>u.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9._-]/g,'');
-const mail=(u,v)=>userKey(u)+(v?'.v'+v:'')+'@'+MAIL_DOMAIN;
-const ADMIN_MAIL=mail(ADMIN_USER,0);
+const userKey=u=>String(u||'').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9._-]/g,'');
+const mail=u=>userKey(u)+'@'+MAIL_DOMAIN;
 
 // ---------- estado ----------
-let uid=null,isOwner=false,unsubs=[],ready=false;
-let students={},grade={counts:{}},blocks={},slots={},cancels={},reps={},wallet={},logins={},myDoc=undefined;
+let uid=null,isOwner=false,ready=false,loadedFor=null,poll=null;
+let students={},blocks={},cancels={},reps={},board={},myDoc=undefined;
 let week=0,selDay=null,busy=false,adm=false,draft=null,created=null,opened={},pwOpen=false;
 
 // ---------- datas ----------
@@ -31,138 +21,95 @@ const dstr=d=>d.getFullYear()+'-'+pad(d.getMonth()+1)+'-'+pad(d.getDate());
 const startOf=(d,h)=>{const x=new Date(d);x.setHours(h,0,0,0);return x};
 const days=w=>{const m=monday(w);return [0,1,2,3,4,5].map(i=>{const d=new Date(m);d.setDate(m.getDate()+i);return d})};
 function wk(date){const d=new Date(date+'T00:00');const w=d.getDay();d.setDate(d.getDate()+(w===0?-6:1-w));return dstr(d)}
-const blk=(date,h,wd)=>!!(blocks[date+'_'+h]||blocks['w'+wd+'_'+h]);
-const fixedN=(wd,h)=>(grade.counts||{})[wd+'_'+h]||0;
-const tsMs=t=>t&&t.toMillis?t.toMillis():+t;
+const key=(date,h)=>date+'_'+h;
+const blk=(date,h,wd)=>isOwner?!!(blocks[key(date,h)]||blocks['w'+wd+'_'+h]):!!(board[key(date,h)]||{}).blocked;
 
-// ocupação: o aluno só enxerga números; o treinador enxerga os nomes
-function count(date,h,wd){
-  if(isOwner)return occNames(date,h,wd).length;
-  const s=slots[date+'_'+h]||{c:0,r:0};return Math.max(0,fixedN(wd,h)-s.c+s.r);
-}
+// Treinador: ocupação por nomes. Aluno: só números vindos do quadro do servidor.
 function occNames(date,h,wd){
   const o=[];
   Object.keys(students).forEach(k=>{if((students[k].fixed||[]).includes(wd+'_'+h)&&!cancels[k+'_'+date+'_'+h])o.push(k)});
-  Object.values(reps).forEach(r=>{if(r.date===date&&r.h===h)o.push(r.sid)});
+  Object.values(reps).forEach(r=>{if(r.date===date&&r.hour===h)o.push(r.student_id)});
   return o;
 }
-const credits=date=>{const w=wallet[uid+'_'+wk(date)];return w?w.e-w.u:0};
+const count=(date,h,wd)=>isOwner?occNames(date,h,wd).length:((board[key(date,h)]||{}).used||0);
+function credits(date){const k=wk(date);
+  return Object.values(cancels).filter(c=>wk(c.date)===k).length-Object.values(reps).filter(r=>wk(r.date)===k).length;
+}
 
-// ---------- ações do aluno ----------
-async function cancelFixed(date,h,wd){
-  if(busy)return;busy=true;render();
+// ---------- carregar dados ----------
+async function load(){
+  if(!uid)return;
+  const who=uid;
   try{
-    const start=startOf(new Date(date+'T00:00'),h);
-    if(start-new Date()<3600000){toast('Só dá para desmarcar até 1 hora antes.')}
-    else{
-      const id=date+'_'+h,cid=uid+'_'+id,w=wk(date);
-      await runTransaction(db,async tx=>{
-        const [sl,wl,c]=await Promise.all([tx.get(doc(db,'slots',id)),tx.get(doc(db,'wallet',uid+'_'+w)),tx.get(doc(db,'cancels',cid))]);
-        if(c.exists())throw new Error('dup');
-        const s=sl.exists()?sl.data():{c:0,r:0},wv=wl.exists()?wl.data():{e:0,u:0};
-        tx.set(doc(db,'slots',id),{date,h,wd,c:s.c+1,r:s.r});
-        tx.set(doc(db,'cancels',cid),{sid:uid,date,h,wd,wk:w,at:Timestamp.fromDate(start)});
-        tx.set(doc(db,'wallet',uid+'_'+w),{uid,wk:w,e:wv.e+1,u:wv.u,last:cid});
-      });
-      toast('Aula desmarcada. Você ganhou uma reposição.');
+    if(isOwner){
+      const [s,c,r,b]=await Promise.all([sb.from('students').select('*'),sb.from('cancels').select('*'),sb.from('reps').select('*'),sb.from('blocks').select('id')]);
+      if(who!==uid)return;
+      const e=s.error||c.error||r.error||b.error;if(e)throw e;
+      students={};s.data.forEach(x=>students[x.id]=x);
+      cancels={};c.data.forEach(x=>cancels[x.student_id+'_'+x.date+'_'+x.hour]=x);
+      reps={};r.data.forEach(x=>reps[x.student_id+'_'+x.date+'_'+x.hour]=x);
+      blocks={};b.data.forEach(x=>blocks[x.id]=true);
+    }else{
+      const from=dstr(monday(0));
+      const [m,c,r,bd]=await Promise.all([
+        sb.from('students').select('*').eq('id',uid).maybeSingle(),
+        sb.from('cancels').select('*').gte('date',from),sb.from('reps').select('*').gte('date',from),
+        sb.rpc('board',{p_monday:dstr(monday(week))})]);
+      if(who!==uid)return;
+      if(m.error||c.error||r.error)throw (m.error||c.error||r.error);
+      myDoc=m.data||null;
+      cancels={};c.data.forEach(x=>cancels[uid+'_'+x.date+'_'+x.hour]=x);
+      reps={};r.data.forEach(x=>reps[uid+'_'+x.date+'_'+x.hour]=x);
+      if(!bd.error){board={};bd.data.forEach(x=>board[key(x.slot_date,x.slot_hour)]=x)}
     }
-  }catch(e){toast('Não foi possível agora. Tente de novo.')}
-  busy=false;render();
+    ready=true;$('#who').textContent=whoText();
+  }catch(e){console.error(e);if(!ready)$('#who').textContent='Não foi possível carregar. Verifique a conexão.'}
+  render();
 }
-async function cancelRep(date,h,wd){
+const whoText=()=>isOwner?'Visão do treinador.':'Desmarque uma aula com 1 hora de antecedência e reponha em outro horário com vaga, na mesma semana. Toda segunda-feira a tabela volta ao normal.';
+async function rpc(name,args,okMsg){
   if(busy)return;busy=true;render();
-  try{
-    if(startOf(new Date(date+'T00:00'),h)-new Date()<3600000){toast('Só dá para desmarcar até 1 hora antes.')}
-    else{
-      const id=date+'_'+h,rid=uid+'_'+id,w=wk(date);
-      await runTransaction(db,async tx=>{
-        const [sl,wl,r]=await Promise.all([tx.get(doc(db,'slots',id)),tx.get(doc(db,'wallet',uid+'_'+w)),tx.get(doc(db,'reps',rid))]);
-        if(!r.exists())throw new Error('nada');
-        const s=sl.data(),wv=wl.data();
-        tx.set(doc(db,'slots',id),{date,h,wd,c:s.c,r:s.r-1});
-        tx.delete(doc(db,'reps',rid));
-        tx.set(doc(db,'wallet',uid+'_'+w),{uid,wk:w,e:wv.e,u:wv.u-1,last:rid});
-      });
-      toast('Reposição desmarcada. Ela voltou para você.');
-    }
-  }catch(e){toast('Não foi possível agora. Tente de novo.')}
-  busy=false;render();
+  try{const {error}=await sb.rpc(name,args);if(error)toast(error.message&&error.message.length<120?error.message:'Não foi possível agora. Tente de novo.');else toast(okMsg)}
+  catch(e){toast('Não foi possível agora. Tente de novo.')}
+  busy=false;await load();
 }
-async function book(date,h,wd){
-  if(busy)return;busy=true;render();
-  try{
-    const d=new Date(date+'T00:00'),start=startOf(d,h),id=date+'_'+h,rid=uid+'_'+id,w=wk(date);
-    let msg='Reposição marcada!';
-    await runTransaction(db,async tx=>{
-      const [sl,wl,r,b1,b2]=await Promise.all([tx.get(doc(db,'slots',id)),tx.get(doc(db,'wallet',uid+'_'+w)),tx.get(doc(db,'reps',rid)),tx.get(doc(db,'blocks',id)),tx.get(doc(db,'blocks','w'+wd+'_'+h))]);
-      const s=sl.exists()?sl.data():{c:0,r:0},wv=wl.exists()?wl.data():{e:0,u:0};
-      if(start<=new Date()){msg='Esse horário já passou.';return}
-      if(b1.exists()||b2.exists()){msg='Esse horário está ocupado.';return}
-      if(wv.e-wv.u<1){msg='Você não tem reposição disponível nesta semana.';return}
-      if(r.exists()){msg='Você já está neste horário.';return}
-      if(fixedN(wd,h)-s.c+s.r>=CAP){msg='Esse horário acabou de lotar.';return}
-      tx.set(doc(db,'slots',id),{date,h,wd,c:s.c,r:s.r+1});
-      tx.set(doc(db,'reps',rid),{sid:uid,date,h,wd,wk:w,at:Timestamp.fromDate(start)});
-      tx.set(doc(db,'wallet',uid+'_'+w),{uid,wk:w,e:wv.e,u:wv.u+1,last:rid});
-    });
-    toast(msg);
-  }catch(e){toast('Não foi possível agora. Tente de novo.')}
-  busy=false;render();
-}
+const cancelFixed=(date,h)=>rpc('cancel_fixed',{p_date:date,p_hour:h},'Aula desmarcada. Você ganhou uma reposição.');
+const cancelRep=(date,h)=>rpc('cancel_rep',{p_date:date,p_hour:h},'Reposição desmarcada. Ela voltou para você.');
+const book=(date,h)=>rpc('book_rep',{p_date:date,p_hour:h},'Reposição marcada!');
 
 // ---------- ações do treinador ----------
-function countsOf(map){const c={};Object.values(map).forEach(s=>(s.fixed||[]).forEach(f=>c[f]=(c[f]||0)+1));return c}
+async function adminCall(body){
+  const {data,error}=await sb.functions.invoke('admin-users',{body});
+  if(error){let m='Não foi possível agora.';try{const j=await error.context.json();if(j&&j.error)m=j.error}catch(e){}throw new Error(m)}
+  return data;
+}
 async function saveStudent(){
   const d=draft;d.name=$('#nm').value.trim();
   if(!d.name){toast('Digite o nome do aluno.');return}
+  const btn=$('#sv');btn.disabled=true;
   try{
     if(d.id){
-      const next={...students,[d.id]:{...students[d.id],name:d.name,fixed:d.fixed}};
-      const b=writeBatch(db);b.update(doc(db,'students',d.id),{name:d.name,fixed:d.fixed});b.set(doc(db,'grade','fixed'),{counts:countsOf(next)});await b.commit();
+      const {error}=await sb.from('students').update({name:d.name,fixed:d.fixed}).eq('id',d.id);if(error)throw error;
       toast('Aluno salvo.');
     }else{
       const user=userKey($('#us').value),pw=$('#pw').value;
-      if(user.length<3){toast('Usuário: pelo menos 3 letras ou números.');return}
-      if(pw.length<6){toast('A senha precisa de pelo menos 6 caracteres.');return}
-      if(user===userKey(ADMIN_USER)){toast('Esse usuário não pode ser usado.');return}
-      if((await getDoc(doc(db,'logins',user))).exists()){toast('Já existe um aluno com esse usuário.');return}
-      const nu=await createAccount(mail(user,0),pw);
-      const next={...students,[nu]:{name:d.name,fixed:d.fixed}};
-      const b=writeBatch(db);
-      b.set(doc(db,'students',nu),{name:d.name,username:user,v:0,fixed:d.fixed});
-      b.set(doc(db,'logins',user),{v:0});
-      b.set(doc(db,'grade','fixed'),{counts:countsOf(next)});
-      await b.commit();
+      await adminCall({action:'create',name:d.name,username:user,password:pw,fixed:d.fixed});
       created={name:d.name,user,pw};toast('Aluno cadastrado.');
     }
-    draft=null;
-  }catch(e){toast(e.code==='auth/email-already-in-use'?'Esse usuário já existe no sistema.':'Não foi possível salvar.')}
-  render();
-}
-async function createAccount(email,pw){ // segunda conexão, para o treinador continuar logado
-  const sec=initializeApp(cfg,'sec'+Date.now()),sa=getAuth(sec);
-  if(EMU)connectAuthEmulator(sa,'http://127.0.0.1:9099',{disableWarnings:true});
-  try{const c=await createUserWithEmailAndPassword(sa,email,pw);return c.user.uid}finally{try{await signOut(sa)}catch(e){}}
+    draft=null;await load();
+  }catch(e){toast(e.message&&e.message.length<120?e.message:'Não foi possível salvar.');btn.disabled=false}
 }
 async function resetPassword(id){
   const s=students[id],pw=prompt('Nova senha para '+s.name+' (mínimo 6 caracteres):');
-  if(!pw)return;if(pw.length<6){toast('A senha precisa de pelo menos 6 caracteres.');return}
-  try{
-    const v=(s.v||0)+1,nu=await createAccount(mail(s.username,v),pw),next={...students};delete next[id];next[nu]={...s,v};
-    const b=writeBatch(db);b.set(doc(db,'students',nu),{name:s.name,username:s.username,v,fixed:s.fixed||[]});b.delete(doc(db,'students',id));
-    b.set(doc(db,'logins',s.username),{v});b.set(doc(db,'grade','fixed'),{counts:countsOf(next)});await b.commit();
-    created={name:s.name,user:s.username,pw};toast('Senha redefinida.');
-  }catch(e){toast('Não foi possível redefinir.')}
+  if(!pw)return;
+  try{await adminCall({action:'reset',id,password:pw});created={name:s.name,user:s.username,pw};toast('Senha redefinida.')}catch(e){toast(e.message)}
   render();
 }
 async function deleteStudent(id){
-  try{const next={...students};delete next[id];const b=writeBatch(db);b.delete(doc(db,'students',id));b.set(doc(db,'grade','fixed'),{counts:countsOf(next)});await b.commit();toast('Aluno excluído.')}catch(e){toast('Não foi possível excluir.')}
+  try{await adminCall({action:'delete',id});toast('Aluno excluído.');await load()}catch(e){toast(e.message)}
 }
 async function toggleBlock(id){
-  try{if(blocks[id])await writeBatch(db).delete(doc(db,'blocks',id)).commit();else await writeBatch(db).set(doc(db,'blocks',id),{on:true}).commit()}catch(e){toast('Não foi possível agora.')}
-}
-async function importBlocks(){
-  try{const b=writeBatch(db);BLOCKS_SEED.forEach(id=>b.set(doc(db,'blocks',id),{on:true}));await b.commit();toast('Horários ocupados importados.')}catch(e){toast('Não foi possível importar.')}
+  try{const r=blocks[id]?await sb.from('blocks').delete().eq('id',id):await sb.from('blocks').insert({id});if(r.error)throw r.error;await load()}catch(e){toast('Não foi possível agora.')}
 }
 
 // ---------- telas ----------
@@ -188,26 +135,26 @@ function render(){
       const mine=[];
       days(0).concat(days(1),days(2),days(3)).forEach(d=>{const date=dstr(d),wd=(d.getDay()+6)%7+1;
         (myDoc.fixed||[]).forEach(f=>{const [w,hh]=f.split('_').map(Number);if(w===wd&&startOf(d,hh)>now&&!cancels[uid+'_'+date+'_'+hh])mine.push({d,date,h:hh,wd,rep:false})});
-        Object.values(reps).forEach(r=>{if(r.date===date&&startOf(d,r.h)>now)mine.push({d,date,h:r.h,wd,rep:true})});
+        Object.values(reps).forEach(r=>{if(r.date===date&&startOf(d,r.hour)>now)mine.push({d,date,h:r.hour,wd,rep:true})});
       });
       mine.sort((a,b)=>startOf(a.d,a.h)-startOf(b.d,b.h));
       h+='<h2>Minhas aulas</h2><div class="mut">Reposições na semana de '+pad(ds[0].getDate())+'/'+pad(ds[0].getMonth()+1)+': <b>'+Math.max(0,credits(dstr(ds[0])))+'</b></div><div style="height:8px"></div>';
       if(!mine.length)h+='<div class="card mut">Nenhuma aula marcada nas próximas semanas.</div>';
       mine.slice(0,12).forEach(m=>{
         const can=startOf(m.d,m.h)-now>=3600000&&!busy;
-        h+=`<div class="card row"><div><div class="hr">${NAMES[(m.d.getDay()+6)%7]} ${pad(m.d.getDate())}/${pad(m.d.getMonth()+1)} · ${pad(m.h)}:00</div><div class="mut">${m.rep?'Reposição':'Horário fixo'}</div></div><button class="b out" ${can?'':'disabled'} data-a="${m.rep?'crep':'cfix'}" data-date="${m.date}" data-h="${m.h}" data-wd="${m.wd}">Desmarcar</button></div>`;
+        h+=`<div class="card row"><div><div class="hr">${NAMES[(m.d.getDay()+6)%7]} ${pad(m.d.getDate())}/${pad(m.d.getMonth()+1)} · ${pad(m.h)}:00</div><div class="mut">${m.rep?'Reposição':'Horário fixo'}</div></div><button class="b out" ${can?'':'disabled'} data-a="${m.rep?'crep':'cfix'}" data-date="${m.date}" data-h="${m.h}">Desmarcar</button></div>`;
       });
     }
     h+='<h2>'+(isOwner?'Quadro da semana':'Marcar reposição')+'</h2>'+dayTabs(ds);
     const d=ds[selDay],date=dstr(d),wd=selDay+1,cr=isOwner?0:credits(date);
     (selDay===5?[7,8,9,10,11]:HOURS).forEach(hh=>{
       const n=count(date,hh,wd),bl=blk(date,hh,wd),left=CAP-n,past=startOf(d,hh)<=now;
-      const inn=!isOwner&&(((myDoc.fixed||[]).includes(wd+'_'+hh)&&!cancels[uid+'_'+date+'_'+hh])||!!reps[uid+'_'+date+'_'+hh]);
+      const inn=!isOwner&&!!(board[key(date,hh)]||{}).mine;
       let btn='';
       if(inn)btn='<span class="mut">Você</span>';
       else if(past)btn='<span class="mut">Encerrado</span>';
       else if(bl)btn='<span class="full">Ocupado</span>';else if(left<=0)btn='<span class="full">Lotado</span>';
-      else if(!isOwner)btn=`<button class="b" ${busy||cr<1?'disabled':''} data-a="rep" data-date="${date}" data-h="${hh}" data-wd="${wd}">Repor</button>`;
+      else if(!isOwner)btn=`<button class="b" ${busy||cr<1?'disabled':''} data-a="rep" data-date="${date}" data-h="${hh}">Repor</button>`;
       let names='';
       if(isOwner&&n){const o=occNames(date,hh,wd);names='<details class="names" data-k="'+date+'_'+hh+'" '+(opened[date+'_'+hh]?'open':'')+'><summary>'+n+(n===1?' aluno':' alunos')+' · ver nomes</summary>'+o.map(k=>'<div class="nm">'+esc((students[k]||{}).name||'?')+(((students[k]||{}).fixed||[]).includes(wd+'_'+hh)?'':' <span class="mut">(reposição)</span>')+'</div>').join('')+'</details>'}
       const ctl=isOwner&&!past?'<div class="row" style="margin-top:8px"><button class="b gh" data-bl="'+date+'_'+hh+'">'+(blocks[date+'_'+hh]?'Liberar este dia':'Ocupado neste dia')+'</button><button class="b gh" data-bl="w'+wd+'_'+hh+'">'+(blocks['w'+wd+'_'+hh]?'Liberar sempre':'Ocupado sempre')+'</button></div>':'';
@@ -232,23 +179,25 @@ function admin(){
   const ks=Object.keys(students).sort((a,b)=>students[a].name.localeCompare(students[b].name));
   if(!ks.length)h+='<div class="card mut">Nenhum aluno ainda.</div>';
   ks.forEach(k=>{const s=students[k];h+=`<div class="card"><div class="hr">${esc(s.name)}</div><div class="mut">${(s.fixed||[]).map(f=>{const [w,hh]=f.split('_');return NAMES[w-1]+' '+pad(hh)+'h'}).join(', ')||'Sem horário'} · usuário: ${esc(s.username||'')}</div><div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="b gh" data-ed="${k}">Editar</button><button class="b gh" data-rs="${k}">Nova senha</button><button class="b out" data-del="${k}">Excluir</button></div></div>`});
-  if(!Object.keys(blocks).length)h+='<h2>Primeira vez</h2><div class="card"><div class="mut">Importar os horários ocupados do sistema antigo (seg 5–13h, qua/sex 13–20h, sáb 7–11h).</div><button class="b" id="impb" style="margin-top:8px">Importar horários ocupados</button></div>';
   return h;
 }
 function bind(){
   const A=$('#app');
   A.querySelectorAll('[data-v]').forEach(e=>e.onclick=()=>{adm=e.dataset.v==='adm';render()});
   A.querySelectorAll('[data-d]').forEach(e=>e.onclick=()=>{selDay=+e.dataset.d;render()});
-  A.querySelectorAll('[data-a]').forEach(e=>e.onclick=()=>{const a=e.dataset.a,x=e.dataset.date,hh=+e.dataset.h,wd=+e.dataset.wd;
-    if(a==='cfix')cancelFixed(x,hh,wd);else if(a==='crep')cancelRep(x,hh,wd);else book(x,hh,wd)});
+  A.querySelectorAll('[data-a]').forEach(e=>e.onclick=()=>{const a=e.dataset.a,x=e.dataset.date,hh=+e.dataset.h;
+    if(a==='cfix')cancelFixed(x,hh);else if(a==='crep')cancelRep(x,hh);else book(x,hh)});
   A.querySelectorAll('details[data-k]').forEach(e=>e.ontoggle=()=>{opened[e.dataset.k]=e.open});
   A.querySelectorAll('[data-bl]').forEach(e=>e.onclick=()=>toggleBlock(e.dataset.bl));
-  const p=$('#prev'),n=$('#next');if(p){p.onclick=()=>{week--;selDay=null;render()};n.onclick=()=>{week++;selDay=null;render()}}
-  const out=$('#out');if(out)out.onclick=()=>signOut(auth);
+  const p=$('#prev'),n=$('#next');if(p){const go=d=>{week+=d;selDay=null;board={};load()};p.onclick=()=>go(-1);n.onclick=()=>go(1)}
+  const out=$('#out');if(out)out.onclick=()=>sb.auth.signOut();
   const acc=$('#acc');if(acc)acc.ontoggle=()=>{pwOpen=acc.open};
   const cp=$('#chpw');if(cp)cp.onclick=async()=>{
     const op=$('#op').value,np=$('#np').value;if(np.length<6){toast('A nova senha precisa de pelo menos 6 caracteres.');return}
-    try{await reauthenticateWithCredential(auth.currentUser,EmailAuthProvider.credential(auth.currentUser.email,op));await updatePassword(auth.currentUser,np);$('#op').value='';$('#np').value='';toast('Senha trocada.')}catch(e){toast('Senha atual incorreta ou erro. Tente de novo.')}};
+    try{const em=(await sb.auth.getUser()).data.user.email;
+      const r=await sb.auth.signInWithPassword({email:em,password:op});if(r.error)throw r.error;
+      const u=await sb.auth.updateUser({password:np});if(u.error)throw u.error;
+      $('#op').value='';$('#np').value='';toast('Senha trocada.')}catch(e){toast('Senha atual incorreta ou erro. Tente de novo.')}};
   if(!adm)return;
   const keep=()=>{draft.name=$('#nm').value;if($('#us')){draft.user=$('#us').value;draft.pw=$('#pw').value}};
   A.querySelectorAll('[data-rm]').forEach(e=>e.onclick=()=>{keep();draft.fixed=draft.fixed.filter(f=>f!==e.dataset.rm);render()});
@@ -257,50 +206,41 @@ function bind(){
   const nw=$('#nw');if(nw)nw.onclick=()=>{draft=null;render()};
   const cpy=$('#cpy');if(cpy)cpy.onclick=async()=>{try{await navigator.clipboard.writeText($('#msg').innerText);toast('Mensagem copiada.')}catch(e){toast('Toque e segure o texto para copiar.')}};
   const cls=$('#cls');if(cls)cls.onclick=()=>{created=null;render()};
-  const ib=$('#impb');if(ib)ib.onclick=importBlocks;
   A.querySelectorAll('[data-ed]').forEach(e=>e.onclick=()=>{const s=students[e.dataset.ed];draft={id:e.dataset.ed,name:s.name,user:s.username,fixed:[...(s.fixed||[])]};render();scrollTo(0,0)});
   A.querySelectorAll('[data-rs]').forEach(e=>e.onclick=()=>resetPassword(e.dataset.rs));
   A.querySelectorAll('[data-del]').forEach(e=>e.onclick=()=>{if(e.dataset.arm!=='1'){e.dataset.arm='1';e.textContent='Toque de novo para excluir';return}deleteStudent(e.dataset.del)});
 }
 
-// ---------- dados em tempo real ----------
-function listen(ref,fn,single){
-  unsubs.push(onSnapshot(ref,s=>{if(single)fn(s);else{const o={};s.docs.forEach(d=>o[d.id]=d.data());fn(o)}ready=true;clearTimeout(timer);render()},e=>{console.error(e);$('#who').textContent='Erro ao carregar. Tente sair e entrar de novo.'}));
-}
-let timer;
+// ---------- sessão ----------
 function start(user){
-  isOwner=user.email===ADMIN_MAIL;uid=user.uid;ready=false;
+  if(uid===user.id&&loadedFor)return;
+  uid=user.id;loadedFor=uid;isOwner=user.app_metadata&&user.app_metadata.role==='admin';
   $('#login').hidden=true;$('#app').hidden=false;
-  $('#who').textContent=isOwner?'Visão do treinador.':'Desmarque uma aula com 1 hora de antecedência e reponha em outro horário com vaga, na mesma semana. Toda segunda-feira a tabela volta ao normal.';
-  timer=setTimeout(()=>{$('#who').textContent='Não foi possível carregar ainda. Verifique sua conexão.'},10000);
-  listen(collection(db,'blocks'),o=>blocks=o);
-  if(isOwner){
-    listen(collection(db,'students'),o=>students=o);listen(collection(db,'cancels'),o=>cancels=o);listen(collection(db,'reps'),o=>reps=o);
-  }else{
-    listen(doc(db,'students',uid),s=>myDoc=s.exists()?s.data():null,true);
-    listen(doc(db,'grade','fixed'),s=>grade=s.exists()?s.data():{counts:{}},true);
-    listen(query(collection(db,'slots'),where('date','>=',dstr(monday(0)))),o=>slots=o);
-    listen(query(collection(db,'cancels'),where('sid','==',uid)),o=>cancels=o);
-    listen(query(collection(db,'reps'),where('sid','==',uid)),o=>reps=o);
-    listen(query(collection(db,'wallet'),where('uid','==',uid)),o=>wallet=o);
-  }
+  $('#who').textContent='Carregando…';
+  load();
+  clearInterval(poll);
+  // atualiza sozinho a cada 20s (vagas mudam quando outros alunos marcam), sem atrapalhar quem está digitando
+  poll=setInterval(()=>{if(document.hidden||busy)return;const a=document.activeElement;if(a&&/INPUT|SELECT|TEXTAREA/.test(a.tagName))return;load()},20000);
 }
 function stop(){
-  unsubs.forEach(u=>u());unsubs=[];ready=false;uid=null;isOwner=false;myDoc=undefined;
-  students={};grade={counts:{}};blocks={};slots={};cancels={};reps={};wallet={};draft=null;created=null;adm=false;week=0;selDay=null;
+  clearInterval(poll);uid=null;loadedFor=null;ready=false;isOwner=false;myDoc=undefined;
+  students={};blocks={};cancels={};reps={};board={};draft=null;created=null;adm=false;week=0;selDay=null;
   $('#app').hidden=true;$('#app').innerHTML='';$('#login').hidden=false;$('#who').textContent='Entre com o usuário e a senha que o seu treinador enviou.';
 }
-onAuthStateChanged(auth,u=>{stop();if(u)start(u)});
+sb.auth.onAuthStateChange((ev,session)=>{
+  if(session&&session.user)setTimeout(()=>start(session.user),0);
+  else if(ev==='SIGNED_OUT'||ev==='INITIAL_SESSION')setTimeout(stop,0);
+});
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&uid)load()});
 
 $('#login').onsubmit=async ev=>{
   ev.preventDefault();const u=userKey($('#lu').value),pw=$('#lp').value,btn=$('#lgo');
   if(!u||!pw){toast('Digite usuário e senha.');return}
   btn.disabled=true;
   try{
-    let v=0;
-    if(u!==userKey(ADMIN_USER)){const l=await getDoc(doc(db,'logins',u));if(l.exists())v=l.data().v||0}
-    await signInWithEmailAndPassword(auth,mail(u,v),pw);
-  }catch(e){toast(['auth/invalid-credential','auth/wrong-password','auth/user-not-found','auth/invalid-email'].includes(e.code)?'Usuário ou senha incorretos.':e.code==='auth/too-many-requests'?'Muitas tentativas. Aguarde alguns minutos.':'Não foi possível entrar. Verifique a conexão.')}
+    const {error}=await sb.auth.signInWithPassword({email:mail(u),password:pw});
+    if(error)toast(error.status===400||/invalid/i.test(error.message)?'Usuário ou senha incorretos.':error.status===429?'Muitas tentativas. Aguarde alguns minutos.':'Não foi possível entrar. Verifique a conexão.');
+  }catch(e){toast('Não foi possível entrar. Verifique a conexão.')}
   btn.disabled=false;
 };
-if('serviceWorker' in navigator&&!EMU)navigator.serviceWorker.register('sw.js').catch(()=>{});
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});

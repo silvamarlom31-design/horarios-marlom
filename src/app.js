@@ -151,9 +151,8 @@ function render(){
     h+='<h2>'+(isOwner?'Quadro da semana':'Marcar reposição')+'</h2>'+dayTabs(ds);
     const d=ds[selDay],date=dstr(d),wd=selDay+1,cr=isOwner?0:credits(date);
     (selDay===5?[7,8,9,10,11]:HOURS).forEach(hh=>{
-      const n=count(date,hh,wd),bl=blk(date,hh,wd),left=capOf(date,hh)-n,past=startOf(d,hh)<=now;
+      const n=count(date,hh,wd),bl=blk(date,hh,wd)||(!isOwner&&!!(board[key(date,hh)]||{}).restricted&&!(board[key(date,hh)]||{}).mine),left=capOf(date,hh)-n,past=startOf(d,hh)<=now;
       const inn=!isOwner&&!!(board[key(date,hh)]||{}).mine;
-      if(!isOwner&&!inn&&(myDoc.no_rep_hours||[]).includes(hh))return;
       let btn='';
       if(inn)btn='<span class="mut">Você</span>';
       else if(past)btn='<span class="mut">Encerrado</span>';

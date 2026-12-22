@@ -10,3 +10,4 @@ alter table public.cancels enable row level security; alter table public.reps en
 -- cancel_fixed, cancel_rep, book_rep (regras: 1h de antecedência, 3 vagas, ocupado, saldo da semana) e board (quadro sem nomes).
 -- O código completo das funções e políticas está nas migrações do projeto (Supabase > Database > Migrations: schema_horarios).
 -- Vagas por horário: tabela hour_caps (padrão 3; hoje 6h = 4). Para mudar, altere a linha da hora (ex.: update public.hour_caps set cap = 5 where hour = 6).
+-- Restrição por aluna: students.no_rep_hours (horas em que NÃO pode repor). Hoje: amanda e livia = {5,6}. Marcável no app (Alunos > Editar).

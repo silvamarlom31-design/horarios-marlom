@@ -86,16 +86,17 @@ async function adminCall(body){
   return data;
 }
 async function saveStudent(){
-  const d=draft;d.name=$('#nm').value.trim();
+  const d=draft;d.name=$('#nm').value.trim();d.nr=$('#nr').checked;
   if(!d.name){toast('Digite o nome do aluno.');return}
   const btn=$('#sv');btn.disabled=true;
   try{
     if(d.id){
-      const {error}=await sb.from('students').update({name:d.name,fixed:d.fixed}).eq('id',d.id);if(error)throw error;
+      const {error}=await sb.from('students').update({name:d.name,fixed:d.fixed,no_rep_hours:d.nr?[5,6]:[]}).eq('id',d.id);if(error)throw error;
       toast('Aluno salvo.');
     }else{
       const user=userKey($('#us').value),pw=$('#pw').value;
-      await adminCall({action:'create',name:d.name,username:user,password:pw,fixed:d.fixed});
+      const c=await adminCall({action:'create',name:d.name,username:user,password:pw,fixed:d.fixed});
+      if(d.nr)await sb.from('students').update({no_rep_hours:[5,6]}).eq('id',c.id);
       created={name:d.name,user,pw};toast('Aluno cadastrado.');
     }
     draft=null;await load();
@@ -152,6 +153,7 @@ function render(){
     (selDay===5?[7,8,9,10,11]:HOURS).forEach(hh=>{
       const n=count(date,hh,wd),bl=blk(date,hh,wd),left=capOf(date,hh)-n,past=startOf(d,hh)<=now;
       const inn=!isOwner&&!!(board[key(date,hh)]||{}).mine;
+      if(!isOwner&&!inn&&(myDoc.no_rep_hours||[]).includes(hh))return;
       let btn='';
       if(inn)btn='<span class="mut">Você</span>';
       else if(past)btn='<span class="mut">Encerrado</span>';
@@ -175,12 +177,13 @@ function admin(){
   h+=`<input id="nm" placeholder="Nome do aluno" value="${esc(d.name)}">`;
   if(!d.id)h+=`<input id="us" placeholder="Usuário de login (ex.: maria)" autocapitalize="none" autocomplete="off" value="${esc(d.user||'')}"><input id="pw" placeholder="Senha (mín. 6)" autocomplete="off" value="${esc(d.pw||'')}">`;
   else h+=`<div class="mut">Usuário: <b>${esc(d.user)}</b></div>`;
+  h+=`<label class="mut" style="display:flex;gap:8px;align-items:center;margin:8px 0"><input type="checkbox" id="nr" style="width:auto;margin:0" ${d.nr?'checked':''}> Não pode repor às 5h e 6h</label>`;
   h+='<div class="mut" style="margin-top:6px">Horários fixos</div><div class="chips">'+d.fixed.map(f=>{const [w,hh]=f.split('_');return `<span class="chip" data-rm="${f}">${NAMES[w-1]} ${pad(hh)}:00 ✕</span>`}).join('')+'</div>';
   h+=`<div class="two"><select id="fd">${NAMES.map((n,i)=>`<option value="${i+1}">${n}</option>`).join('')}</select><select id="fh">${HOURS.map(x=>`<option value="${x}">${pad(x)}:00</option>`).join('')}</select><button class="b gh" id="addf">+</button></div>`;
   h+='<div class="row" style="margin-top:10px"><button class="b" id="sv">Salvar aluno</button>'+(d.id?'<button class="b gh" id="nw">Cancelar</button>':'')+'</div></div><h2>Alunos cadastrados</h2>';
   const ks=Object.keys(students).sort((a,b)=>students[a].name.localeCompare(students[b].name));
   if(!ks.length)h+='<div class="card mut">Nenhum aluno ainda.</div>';
-  ks.forEach(k=>{const s=students[k];h+=`<div class="card"><div class="hr">${esc(s.name)}</div><div class="mut">${(s.fixed||[]).map(f=>{const [w,hh]=f.split('_');return NAMES[w-1]+' '+pad(hh)+'h'}).join(', ')||'Sem horário'} · usuário: ${esc(s.username||'')}</div><div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="b gh" data-ed="${k}">Editar</button><button class="b gh" data-rs="${k}">Nova senha</button><button class="b out" data-del="${k}">Excluir</button></div></div>`});
+  ks.forEach(k=>{const s=students[k];h+=`<div class="card"><div class="hr">${esc(s.name)}</div><div class="mut">${(s.fixed||[]).map(f=>{const [w,hh]=f.split('_');return NAMES[w-1]+' '+pad(hh)+'h'}).join(', ')||'Sem horário'} · usuário: ${esc(s.username||'')}${(s.no_rep_hours||[]).length?' · sem reposição às '+s.no_rep_hours.map(x=>x+'h').join(' e '):''}</div><div class="row" style="margin-top:8px;flex-wrap:wrap"><button class="b gh" data-ed="${k}">Editar</button><button class="b gh" data-rs="${k}">Nova senha</button><button class="b out" data-del="${k}">Excluir</button></div></div>`});
   return h;
 }
 function bind(){
@@ -201,14 +204,14 @@ function bind(){
       const u=await sb.auth.updateUser({password:np});if(u.error)throw u.error;
       $('#op').value='';$('#np').value='';toast('Senha trocada.')}catch(e){toast('Senha atual incorreta ou erro. Tente de novo.')}};
   if(!adm)return;
-  const keep=()=>{draft.name=$('#nm').value;if($('#us')){draft.user=$('#us').value;draft.pw=$('#pw').value}};
+  const keep=()=>{draft.name=$('#nm').value;draft.nr=$('#nr').checked;if($('#us')){draft.user=$('#us').value;draft.pw=$('#pw').value}};
   A.querySelectorAll('[data-rm]').forEach(e=>e.onclick=()=>{keep();draft.fixed=draft.fixed.filter(f=>f!==e.dataset.rm);render()});
   $('#addf').onclick=()=>{keep();const f=$('#fd').value+'_'+$('#fh').value;if(!draft.fixed.includes(f))draft.fixed.push(f);render()};
   $('#sv').onclick=saveStudent;
   const nw=$('#nw');if(nw)nw.onclick=()=>{draft=null;render()};
   const cpy=$('#cpy');if(cpy)cpy.onclick=async()=>{try{await navigator.clipboard.writeText($('#msg').innerText);toast('Mensagem copiada.')}catch(e){toast('Toque e segure o texto para copiar.')}};
   const cls=$('#cls');if(cls)cls.onclick=()=>{created=null;render()};
-  A.querySelectorAll('[data-ed]').forEach(e=>e.onclick=()=>{const s=students[e.dataset.ed];draft={id:e.dataset.ed,name:s.name,user:s.username,fixed:[...(s.fixed||[])]};render();scrollTo(0,0)});
+  A.querySelectorAll('[data-ed]').forEach(e=>e.onclick=()=>{const s=students[e.dataset.ed];draft={id:e.dataset.ed,name:s.name,user:s.username,nr:(s.no_rep_hours||[]).includes(5),fixed:[...(s.fixed||[])]};render();scrollTo(0,0)});
   A.querySelectorAll('[data-rs]').forEach(e=>e.onclick=()=>resetPassword(e.dataset.rs));
   A.querySelectorAll('[data-del]').forEach(e=>e.onclick=()=>{if(e.dataset.arm!=='1'){e.dataset.arm='1';e.textContent='Toque de novo para excluir';return}deleteStudent(e.dataset.del)});
 }

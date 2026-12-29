@@ -13,3 +13,4 @@ Seg–sex 5h–20h, sáb 7h–11h, 3 vagas/horário (exceção: 6h tem 4; tabela
 - Teste ponta a ponta: `ADMIN_PW=... node tests/e2e.mjs` (cria e apaga alunos de teste).
 - Mudar regra/tabela: apply_migration no Supabase + ajustar src/app.js + rodar o teste.
 Nunca commitar nomes de alunos nem senhas (repo público).
+- O plano grátis do Supabase pausa o projeto após 7 dias sem uso (login falha com 'senha incorreta'). Mantido ativo por .github/workflows/manter-ativo.yml (chama rpc/ping todo dia). Se pausar: restore_project e esperar ~6 min.
